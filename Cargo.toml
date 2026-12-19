@@ -1,6 +1,6 @@
 [package]
 name = "bootforge"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "A careful bootable USB creator for Windows: writes ISO and disk images to USB drives"
 authors = ["Zheer Khalid (https://zheer.dev)"]

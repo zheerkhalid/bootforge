@@ -7,7 +7,7 @@ Set-Location $root
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
 
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $exe = Join-Path $target "release\BootForge.exe"
 if (-not (Test-Path $exe)) { throw "BootForge.exe was not found in $target\release" }
