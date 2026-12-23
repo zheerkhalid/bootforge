@@ -13,7 +13,7 @@ Pick an image, pick a drive, and BootForge tells you what the image is, which wr
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-7ED321?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-4.8%20MB-475569?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-5.0%20MB-475569?style=for-the-badge" />
 </p>
 
 <p>
@@ -144,7 +144,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/bootforge/re
 |---|---|
 | `BootForge-Setup.exe` | Installer with shortcuts and an uninstaller |
 | `BootForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `BootForge.exe` | The bare 4.8 MB EXE |
+| `BootForge.exe` | The bare 5.0 MB EXE |
 
 BootForge starts without administrator rights and asks for them when you start writing.
 
