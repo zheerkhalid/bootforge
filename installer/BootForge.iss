@@ -1,7 +1,7 @@
 ; BootForge installer (Inno Setup 6).
 
 #ifndef AppVersion
-  #define AppVersion "1.1.1"
+  #define AppVersion "1.2.0"
 #endif
 ; Cargo's output folder. scripts\package.ps1 passes CARGO_TARGET_DIR when that is set.
 #ifndef TargetDir

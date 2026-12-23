@@ -420,16 +420,24 @@ impl App {
                                 }
                             });
                     });
-                if let Job::Backup { .. } = &pending.job {
+                if let Job::Backup { out, .. } = &pending.job {
+                    let gzip = crate::imaging::is_gzip_name(out);
                     ui.add_space(4.0);
                     parts::note(
                         ui,
                         Icon::INFO,
                         p.info,
-                        &format!(
-                            "The image file will be {} large, the full size of the drive.",
-                            human_size(d.size)
-                        ),
+                        &if gzip {
+                            format!(
+                                "The image file is compressed. In the worst case it needs about {}, the full size of the drive.",
+                                human_size(d.size)
+                            )
+                        } else {
+                            format!(
+                                "The image file will be {} large, the full size of the drive.",
+                                human_size(d.size)
+                            )
+                        },
                     );
                 }
                 ui.add_space(8.0);

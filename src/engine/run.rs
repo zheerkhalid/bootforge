@@ -5,17 +5,17 @@
 //! on an image file. Only [`run_real`] touches the Windows device layer.
 
 use super::{Job, Outcome, Reporter, ResetOptions, Stage, Summary};
-use crate::blockdev::{BlockDevice, FileSource, ReadAt, SubDevice};
+use crate::blockdev::{BlockDevice, FileSource, ReadAt, SubDevice, Tracked};
 use crate::error::{Error, IoContext, Result};
 use crate::iso::IsoImage;
 use crate::model::{
-    Arch, Cancel, Checksums, FileSystem, Scheme, TargetSystem, WriteMode, WriteOptions,
+    Arch, Cancel, Checksums, FileSystem, PackFormat, Scheme, TargetSystem, WriteMode, WriteOptions,
 };
 use crate::part::{self, PartSpec, PartType};
 use crate::plan::{FAT32_MAX_FILE, SWM_PART_MB};
 use crate::safety::{self, Policy, Refusal};
 use crate::util::{human_duration, human_size, human_speed};
-use crate::{device, exfat, fat32, imaging, sys, unattend};
+use crate::{compress, device, exfat, fat32, imaging, sys, unattend};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -851,10 +851,55 @@ pub fn backup_device(
 ) -> Result<Checksums> {
     rep.stage(Stage::ReadingDrive);
     let total = dev.size();
+    if imaging::is_gzip_name(out) {
+        rep.log("The backup is compressed (gzip) while it is written.");
+    }
     let sums = imaging::backup_to_file(dev, out, cancel, &mut |done| rep.progress(done, total))?;
     rep.log(format!("Saved {} to {}", human_size(total), out.display()));
     rep.log(format!("SHA-256 {}", sums.sha256));
     Ok(sums)
+}
+
+/// Opens the image for image mode. A compressed one is unpacked once first,
+/// without writing anything: it must be intact and fit on the drive.
+fn open_image(
+    path: &Path,
+    drive_size: u64,
+    cancel: &Cancel,
+    rep: &mut Reporter,
+) -> Result<Box<dyn ReadAt>> {
+    let open = || FileSource::open(path).ctx("Could not open the image");
+    let mut src = open()?;
+    let Some(format) = compress::detect_source(&mut src).ctx("Could not read the image file")?
+    else {
+        return Ok(Box::new(src));
+    };
+    rep.stage(Stage::CheckingImage);
+    if format == PackFormat::Xz {
+        // The size it states; whether that is true shows below.
+        if let Some(size) = compress::xz_size(&mut src).filter(|s| *s > drive_size) {
+            return Err(Error::Refused(format!(
+                "the unpacked image ({}) is larger than the drive ({})",
+                human_size(size),
+                human_size(drive_size)
+            )));
+        }
+    }
+    let total = src.size();
+    let size = compress::measure(format, Box::new(src), drive_size, cancel, &mut |done| {
+        rep.progress(done, total)
+    })?;
+    rep.log(format!(
+        "The compressed image is intact: {} of {} unpacks to {}.",
+        human_size(total),
+        format.label(),
+        human_size(size)
+    ));
+    Ok(Box::new(compress::Unpacked::new(
+        format,
+        Box::new(open()?),
+        size,
+    )))
 }
 
 /// Runs a destructive job on an already opened device. Returns summary lines.
@@ -868,8 +913,8 @@ pub fn run_on_device(
     match job {
         Job::Write { info, options, .. } => match options.mode {
             WriteMode::Image => {
-                let mut src = FileSource::open(&info.path).ctx("Could not open the image")?;
-                write_image_raw(&mut src, dev, options, cancel, rep)
+                let mut src = open_image(&info.path, dev.size(), cancel, rep)?;
+                write_image_raw(src.as_mut(), dev, options, cancel, rep)
             }
             WriteMode::Files => {
                 let src = FileSource::open(&info.path).ctx("Could not open the image")?;
@@ -887,20 +932,20 @@ pub fn run_on_device(
 // --------------------------------------------------------------------------------------
 
 /// What the drive looks like after a job that did not finish.
-fn drive_state(job: &Job, opened: bool) -> &'static str {
+fn drive_state(job: &Job, wrote: bool) -> &'static str {
     if !job.destructive() {
         "The drive was only read; it is unchanged."
-    } else if opened {
+    } else if wrote {
         "The drive may be partly written and unusable as it is. Write it again, or use \"Restore to an empty drive\" in Drive tools."
     } else {
-        "Nothing was written to the drive."
+        "Nothing was written to the drive; what was on it is still there."
     }
 }
 
 pub(super) fn run_real(job: &Job, policy: &Policy, cancel: &Cancel, rep: &mut Reporter) -> Outcome {
     let started = Instant::now();
-    let mut opened = false;
-    match real_inner(job, policy, cancel, rep, &mut opened) {
+    let mut wrote = false;
+    match real_inner(job, policy, cancel, rep, &mut wrote) {
         Ok(mut summary) => {
             summary.seconds = started.elapsed().as_secs();
             rep.log(format!("Done in {}.", human_duration(summary.seconds)));
@@ -908,11 +953,11 @@ pub(super) fn run_real(job: &Job, policy: &Policy, cancel: &Cancel, rep: &mut Re
         }
         Err(Error::Cancelled) => {
             rep.log("Cancelled.");
-            Outcome::Cancelled(drive_state(job, opened).to_string())
+            Outcome::Cancelled(drive_state(job, wrote).to_string())
         }
         Err(e) => {
             rep.log(format!("Failed: {e}"));
-            Outcome::Failed(format!("{e}\n\n{}", drive_state(job, opened)))
+            Outcome::Failed(format!("{e}\n\n{}", drive_state(job, wrote)))
         }
     }
 }
@@ -922,7 +967,7 @@ fn real_inner(
     policy: &Policy,
     cancel: &Cancel,
     rep: &mut Reporter,
-    opened: &mut bool,
+    wrote: &mut bool,
 ) -> Result<Summary> {
     rep.log(job.title());
     if !sys::is_elevated() {
@@ -946,11 +991,15 @@ fn real_inner(
             Ok(()) | Err(Refusal::ReadOnly) => {}
             Err(r) => return Err(r.into()),
         }
-        if out.parent().and_then(device::disk_of_path) == Some(now.number) {
+        if out
+            .parent()
+            .is_some_and(|dir| device::disks_of_path(dir).contains(&now.number))
+        {
             return Err(Refusal::HoldsFile(out.clone()).into());
         }
         if let Some(free) = out.parent().and_then(sys::free_space) {
-            if free < now.size {
+            // How small a compressed backup gets shows only while it is made.
+            if free < now.size && !imaging::is_gzip_name(out) {
                 return Err(Error::Msg(format!(
                     "The backup needs {}, but only {} is free in the chosen folder.",
                     human_size(now.size),
@@ -965,14 +1014,23 @@ fn real_inner(
             now.bus.label(),
             now.number
         ));
-        let mut raw = device::open_for_read(now.number)?;
+        let mut raw = device::open_for_read(now)?;
         let sums = backup_device(&mut raw, out, cancel, rep)?;
         rep.stage(Stage::Finishing);
         drop(raw);
+        let packed = std::fs::metadata(out)
+            .ok()
+            .filter(|_| imaging::is_gzip_name(out))
+            .map(|m| format!(", compressed to {}", human_size(m.len())))
+            .unwrap_or_default();
         return Ok(Summary {
             headline: "Backup finished".into(),
             lines: vec![
-                format!("{} saved to {}", human_size(now.size), out.display()),
+                format!(
+                    "{} saved to {}{packed}",
+                    human_size(now.size),
+                    out.display()
+                ),
                 format!("SHA-256: {}", sums.sha256),
             ],
             seconds: 0,
@@ -985,10 +1043,10 @@ fn real_inner(
         Job::Backup { .. } => unreachable!("handled above"),
     };
     let clearance = safety::clear(expected, &disks, policy, &needed)?;
-    // The letter-based rule misses files reached through mount points or
-    // substituted drives; ask Windows which disk really holds them.
+    // The letter-based rule misses files reached through mount points, links
+    // or substituted drives; ask Windows which disk really holds them.
     for f in &needed {
-        if device::disk_of_path(f) == Some(expected.number) {
+        if device::disks_of_path(f).contains(&expected.number) {
             return Err(Refusal::HoldsFile(f.clone()).into());
         }
     }
@@ -1009,7 +1067,6 @@ fn real_inner(
 
     rep.stage(Stage::Locking);
     let mut raw = device::open_for_write(&clearance)?;
-    *opened = true;
     let letters: String = clearance
         .letters()
         .iter()
@@ -1028,7 +1085,9 @@ fn real_inner(
         splitter: dism.as_ref().map(|d| d as &dyn WimSplitter),
         work_dir: sys::work_dir().join(format!("split-{}", std::process::id())),
     };
-    let result = run_on_device(job, &mut raw, &params, cancel, rep);
+    let mut tracked = Tracked::new(&mut raw);
+    let result = run_on_device(job, &mut tracked, &params, cancel, rep);
+    *wrote = tracked.wrote;
 
     // Whatever happened: flush, unlock, let Windows re-read the drive.
     rep.stage(Stage::Finishing);
@@ -1362,6 +1421,7 @@ mod tests {
             serial: "S".into(),
             model: "M".into(),
             size: 1,
+            layout: String::new(),
         };
         let backup = Job::Backup {
             disk: disk.clone(),
@@ -1376,6 +1436,105 @@ mod tests {
         assert!(drive_state(&reset, true).contains("partly written"));
     }
 
+    /// Runs an image-mode job against a device in memory. Returns the result
+    /// and whether the device was written to.
+    fn write_file_to(
+        dev: &mut MemDevice,
+        path: &Path,
+        cancel: &Cancel,
+    ) -> (Result<Vec<String>>, bool) {
+        let job = Job::Write {
+            info: crate::iso::inspect(path).unwrap(),
+            disk: crate::model::DiskIdentity {
+                number: 7,
+                serial: "S".into(),
+                model: "M".into(),
+                size: dev.size(),
+                layout: String::new(),
+            },
+            options: WriteOptions {
+                mode: WriteMode::Image,
+                ..WriteOptions::default()
+            },
+        };
+        let (mut rep, rx) = Reporter::collecting();
+        let mut tracked = Tracked::new(dev);
+        let r = run_on_device(&job, &mut tracked, &params(), cancel, &mut rep);
+        let wrote = tracked.wrote;
+        if r.is_ok() {
+            // The stages announced are the ones that ran.
+            let ran: Vec<Stage> = rx
+                .try_iter()
+                .filter_map(|e| match e {
+                    Event::Stage(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            let announced: Vec<Stage> = job
+                .stages()
+                .into_iter()
+                .filter(|s| !matches!(s, Stage::Checking | Stage::Locking | Stage::Finishing))
+                .collect();
+            assert_eq!(ran, announced);
+        }
+        assert_eq!(wrote, dev.writes > 0);
+        (r, wrote)
+    }
+
+    #[test]
+    fn compressed_images_are_written_unpacked_and_checked_first() {
+        use crate::compress::tests::{gzip, xz};
+        let dir = std::env::temp_dir().join(format!("bootforge-packed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A disk image with an MBR and one partition.
+        let mut image = build::pattern(3 * MIB as usize, 5, 9);
+        image[..512].fill(0);
+        image[446 + 4] = 0x0C;
+        image[446 + 8] = 8;
+        image[446 + 12] = 200;
+        image[510] = 0x55;
+        image[511] = 0xAA;
+        for (name, packed) in [("a.img.gz", gzip(&image)), ("a.img.xz", xz(&image))] {
+            let path = dir.join(name);
+            std::fs::write(&path, &packed).unwrap();
+            let info = crate::iso::inspect(&path).unwrap();
+            assert_eq!(info.kind, crate::model::ImageKind::DiskImage, "{name}");
+            assert_eq!(info.size, image.len() as u64, "{name}");
+            assert_eq!(info.file_size(), packed.len() as u64);
+            assert_eq!(info.partitions.len(), 1);
+
+            let mut dev = MemDevice::new(4 * MIB, 512);
+            let (r, wrote) = write_file_to(&mut dev, &path, &Cancel::new());
+            assert_eq!(r.unwrap().len(), 2);
+            assert!(wrote);
+            assert!(dev.data[..image.len()] == image[..], "{name}");
+
+            // Too small, damaged or cancelled: the drive keeps its contents.
+            let mut small = MemDevice::new(2 * MIB, 512);
+            let (r, wrote) = write_file_to(&mut small, &path, &Cancel::new());
+            assert!(matches!(r, Err(Error::Refused(_))) && !wrote, "{name}");
+            let cancel = Cancel::new();
+            cancel.cancel();
+            let mut dev = MemDevice::new(4 * MIB, 512);
+            let (r, wrote) = write_file_to(&mut dev, &path, &cancel);
+            assert!(matches!(r, Err(Error::Cancelled)) && !wrote, "{name}");
+            std::fs::write(&path, &packed[..packed.len() - 40]).unwrap();
+            let (r, wrote) = write_file_to(&mut dev, &path, &Cancel::new());
+            assert!(matches!(r, Err(Error::Invalid(_))) && !wrote, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plain_image_that_does_not_fit_leaves_the_drive_untouched() {
+        let path = std::env::temp_dir().join(format!("bootforge-big-{}.img", std::process::id()));
+        std::fs::write(&path, build::pattern(2 * MIB as usize, 5, 9)).unwrap();
+        let mut dev = MemDevice::new(MIB, 512);
+        let (r, wrote) = write_file_to(&mut dev, &path, &Cancel::new());
+        assert!(r.is_err() && !wrote);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn real_jobs_fail_cleanly_without_elevation_or_device() {
         // Disk number 4000 does not exist; whether or not the test process
@@ -1386,6 +1545,7 @@ mod tests {
                 serial: "NONE".into(),
                 model: "NONE".into(),
                 size: 1 << 30,
+                layout: String::new(),
             },
             options: ResetOptions::default(),
         };

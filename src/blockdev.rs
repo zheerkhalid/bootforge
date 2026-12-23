@@ -160,6 +160,42 @@ impl BlockDevice for MemDevice {
     }
 }
 
+/// Passes everything on and remembers whether anything was written, so that
+/// a job that ends early can say truthfully what state the drive is in.
+pub struct Tracked<'a> {
+    inner: &'a mut dyn BlockDevice,
+    pub wrote: bool,
+}
+
+impl<'a> Tracked<'a> {
+    pub fn new(inner: &'a mut dyn BlockDevice) -> Tracked<'a> {
+        Tracked {
+            inner,
+            wrote: false,
+        }
+    }
+}
+
+impl BlockDevice for Tracked<'_> {
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        // Also when it fails: part of it may have reached the drive.
+        self.wrote = true;
+        self.inner.write_at(offset, buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A window (one partition) of a larger device.
 pub struct SubDevice<'a> {
     inner: &'a mut dyn BlockDevice,

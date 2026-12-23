@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -180,10 +180,55 @@ pub fn verify_image(
 // Backup
 // --------------------------------------------------------------------------------------
 
-/// Copies the whole device into the image file `out` (created or truncated)
-/// and returns the checksums of the image.
+/// The writing end of a backup file: hashes what reaches the disk.
+struct HashedFile {
+    file: File,
+    hasher: MultiHasher,
+}
+
+impl Write for HashedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Whether a backup to this file is compressed: its name ends in `.gz`.
+pub fn is_gzip_name(out: &Path) -> bool {
+    out.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+}
+
+/// Creates a new file next to `out` for a backup that is not complete yet.
+fn create_partial(out: &Path) -> Result<(File, PathBuf)> {
+    let name = out.file_name().unwrap_or_default().to_string_lossy();
+    for n in 1..100 {
+        let path = out.with_file_name(if n == 1 {
+            format!("{name}.partial")
+        } else {
+            format!("{name}.partial{n}")
+        });
+        match File::create_new(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Error::io("Could not create the backup file", e)),
+        }
+    }
+    Err(Error::msg(
+        "Could not create the backup file: too many unfinished backups are in that folder.",
+    ))
+}
+
+/// Copies the whole device into the image file `out` and returns the
+/// checksums of that file. With a name ending in `.gz` it is compressed.
 ///
-/// On any error, including cancellation, the partial file is deleted.
+/// The data goes into a `.partial` file that takes the final name only when
+/// it is complete, so an earlier backup of that name survives a failure. On
+/// any error, including cancellation, the partial file is deleted.
 /// Restoring a backup is [`write_image`] with the file as source.
 ///
 /// `progress` receives the bytes copied so far, ending at `dev.size()`.
@@ -196,26 +241,48 @@ pub fn backup_to_file(
     if dev.sector_size() == 0 {
         return Err(Error::invalid("The drive reports a sector size of zero."));
     }
-    let mut file = File::create(out).ctx("Could not create the backup file")?;
-    let result = copy_device(dev, &mut file, cancel, progress);
-    drop(file);
+    let (file, partial) = create_partial(out)?;
+    let hashed = HashedFile {
+        file,
+        hasher: MultiHasher::new(),
+    };
+    let result = if is_gzip_name(out) {
+        let mut gz = flate2::write::GzEncoder::new(hashed, flate2::Compression::fast());
+        copy_device(dev, &mut gz, cancel, progress)
+            .and_then(|()| gz.finish().ctx("Could not finish the backup file"))
+    } else {
+        let mut plain = hashed;
+        copy_device(dev, &mut plain, cancel, progress).map(|()| plain)
+    };
+    let result = result.and_then(|done| {
+        done.file
+            .sync_all()
+            .ctx("Could not finish the backup file")?;
+        Ok(done.hasher.finish())
+    });
     if result.is_err() {
         // Never leave a truncated image behind that looks like a backup.
-        let _ = std::fs::remove_file(out);
+        let _ = std::fs::remove_file(&partial);
+        return result;
+    }
+    if let Err(e) = std::fs::rename(&partial, out) {
+        return Err(Error::msg(format!(
+            "The backup is complete but could not be given its name ({e}). It was kept as {}",
+            partial.display()
+        )));
     }
     result
 }
 
 fn copy_device(
     dev: &mut dyn BlockDevice,
-    file: &mut File,
+    file: &mut dyn Write,
     cancel: &Cancel,
     progress: ProgressFn,
-) -> Result<Checksums> {
+) -> Result<()> {
     let size = dev.size();
     let chunk = chunk_len(dev.sector_size());
     let mut buf = vec![0u8; chunk];
-    let mut hasher = MultiHasher::new();
     let mut offset = 0u64;
     while offset < size {
         cancel.check()?;
@@ -224,13 +291,10 @@ fn copy_device(
             .map_err(|e| Error::io(format!("Could not read the drive at offset {offset}"), e))?;
         file.write_all(&buf[..n])
             .ctx("Could not write the backup file (is the disk full?)")?;
-        hasher.update(&buf[..n]);
         offset += n as u64;
         progress(offset);
     }
-    cancel.check()?;
-    file.sync_all().ctx("Could not finish the backup file")?;
-    Ok(hasher.finish())
+    cancel.check()
 }
 
 // --------------------------------------------------------------------------------------
@@ -887,6 +951,58 @@ mod tests {
         for p in [dev_path, backup_path, restored_path] {
             std::fs::remove_file(p).unwrap();
         }
+    }
+
+    #[test]
+    fn a_failed_backup_keeps_the_earlier_one() {
+        let dir = temp("keep-earlier");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["stick.img", "stick.img.gz"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"the backup from last week").unwrap();
+            let mut dev = MemDevice::new(3 * MIB, 512);
+            let cancel = Cancel::new();
+            let c = cancel.clone();
+            let r = backup_to_file(&mut dev, &path, &cancel, &mut |_| c.cancel());
+            assert!(r.unwrap_err().is_cancelled());
+            assert_eq!(std::fs::read(&path).unwrap(), b"the backup from last week");
+            // A successful one replaces it, and nothing else is left behind.
+            backup_to_file(&mut dev, &path, &Cancel::new(), &mut |_| {}).unwrap();
+            assert_ne!(std::fs::read(&path).unwrap(), b"the backup from last week");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compressed_backup_restores_to_the_same_bytes() {
+        let path = temp("packed").with_extension("img.gz");
+        let mut dev = MemDevice::new(5 * MIB, 512);
+        let data = sample(MIB as usize + 512 * 7);
+        dev.data[..data.len()].copy_from_slice(&data);
+        let sums = backup_to_file(&mut dev, &path, &Cancel::new(), &mut |_| {}).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert!((file.len() as u64) < 2 * MIB, "{}", file.len());
+        // The checksums are those of the file, so that they can be checked.
+        let mut h = MultiHasher::new();
+        h.update(&file);
+        assert_eq!(sums, h.finish());
+        let open = || Box::new(FileSource::open(&path).unwrap());
+        let format = crate::model::PackFormat::Gzip;
+        let size = crate::compress::measure(format, open(), u64::MAX, &Cancel::new(), &mut |_| {})
+            .unwrap();
+        assert_eq!(size, 5 * MIB);
+        let mut back = MemDevice::new(5 * MIB, 512);
+        write_image(
+            &mut crate::compress::Unpacked::new(format, open(), size),
+            &mut back,
+            &Cancel::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(back.data == dev.data);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

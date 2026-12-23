@@ -182,10 +182,10 @@ impl App {
         } else {
             settings::app_dir()
         };
-        let mut settings = if options.demo {
-            Settings::default()
+        let (mut settings, settings_note) = if options.demo {
+            (Settings::default(), None)
         } else {
-            Settings::load(&app_dir)
+            Settings::load_reporting(&app_dir)
         };
         if options.light {
             settings.theme = ThemeChoice::Light;
@@ -257,6 +257,10 @@ impl App {
         app.opts.verify = app.settings.verify;
         app.opts.eject = app.settings.eject;
         app.opts.quick_format = app.settings.quick_format;
+        if let Some(note) = settings_note {
+            app.logbook.push(note.clone());
+            app.toast(note, true);
+        }
         app.reload_disks(ctx);
         if let Some(path) = &options.image {
             app.set_image(ctx, Slot::Create, path.clone());
@@ -380,6 +384,23 @@ impl App {
             ));
         }
         self.prune_selections();
+        let gone = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| !logic::still_confirmed(p.job.disk(), &self.disks));
+        if gone {
+            self.drop_confirmation();
+        }
+    }
+
+    /// Closes an open confirmation whose drive is no longer what it says.
+    fn drop_confirmation(&mut self) {
+        if self.pending.take().is_some() {
+            self.toast(
+                "The drives changed while the confirmation was open, so it was closed. Check the drive and start again.",
+                true,
+            );
+        }
     }
 
     /// Drops every drive selection that is not the same offered device any more.
@@ -443,7 +464,7 @@ impl App {
                     }
                     self.opts = plan::default_options(&loaded.advice, &self.settings);
                     self.hash
-                        .set_file(loaded.info.path.clone(), Some(loaded.info.size));
+                        .set_file(loaded.info.path.clone(), Some(loaded.info.file_size()));
                 }
                 *self.slot_mut(slot) = ImageSlot::Ready(loaded);
             }
@@ -504,7 +525,10 @@ impl App {
         }
         let mut dialog = rfd::FileDialog::new()
             .set_title("Choose an image")
-            .add_filter("Disk images (ISO, IMG)", &["iso", "img"])
+            .add_filter(
+                "Disk images (ISO, IMG, also as .gz or .xz)",
+                &["iso", "img", "raw", "gz", "xz"],
+            )
             .add_filter("ISO images", &["iso"])
             .add_filter("IMG disk images", &["img"])
             .add_filter("All files", &["*"]);
@@ -601,6 +625,7 @@ impl App {
                                     .push(format!("The drives could not be listed: {e}"));
                             }
                             self.disks.clear();
+                            self.drop_confirmation();
                             self.disks_error = Some(e);
                             self.pending_disk = None;
                             self.create_disk = None;

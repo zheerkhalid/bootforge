@@ -8,8 +8,8 @@
 
 use crate::blockdev::{BlockDevice, FileDevice, FileSource, MemDevice, MemSource, SubDevice};
 use crate::engine::{
-    backup_device, reset_device, write_files, write_image_raw, FilesParams, Reporter, ResetOptions,
-    WimSplitter,
+    backup_device, reset_device, run_on_device, write_files, write_image_raw, FilesParams,
+    Reporter, ResetOptions, WimSplitter,
 };
 use crate::error::{Error, Result};
 use crate::iso::{self, IsoImage};
@@ -497,6 +497,36 @@ fn run_inner(log: &mut Vec<String>, keep: Option<&Path>) -> Result<()> {
             "install.wim of {}: split planned with DISM, refused without it",
             human_size(bw.install_size)
         ));
+    }
+
+    // ---- 6c. compressed images -------------------------------------------------------
+    {
+        let mut dev = MemDevice::new(8 * MIB, 512);
+        dev.data[..linux.len()].copy_from_slice(&linux);
+        let path = dir.join("backup.img.gz");
+        backup_device(&mut dev, &path, &cancel, &mut rep)?;
+        let packed = iso::inspect(&path)?;
+        ensure(
+            packed.size == dev.data.len() as u64 && packed.is_hybrid(),
+            "the compressed backup is recognised",
+        )?;
+        let job = crate::engine::Job::Write {
+            info: packed,
+            disk: stick.identity(),
+            options: WriteOptions::default(),
+        };
+        let mut back = MemDevice::new(8 * MIB, 512);
+        run_on_device(&job, &mut back, &params, &cancel, &mut rep)?;
+        ensure(back.data == dev.data, "restored drive is identical")?;
+        let whole = std::fs::read(&path).map_err(io("reading the backup"))?;
+        std::fs::write(&path, &whole[..whole.len() / 2]).map_err(io("cutting the backup"))?;
+        let mut untouched = MemDevice::new(8 * MIB, 512);
+        ensure(
+            run_on_device(&job, &mut untouched, &params, &cancel, &mut rep).is_err()
+                && untouched.writes == 0,
+            "a damaged compressed image is refused before any write",
+        )?;
+        ok("compressed image: backup, check, restore; a damaged one is refused untouched".into());
     }
 
     // ---- 7. restore to an empty drive -------------------------------------------------

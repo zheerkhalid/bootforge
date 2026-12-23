@@ -44,6 +44,7 @@ pub fn disks() -> Vec<Disk> {
         scheme: Some(Scheme::Mbr),
         partitions: Vec::new(),
         is_system: false,
+        layout: String::new(),
         holds_program: false,
         read_only: false,
         offline: false,

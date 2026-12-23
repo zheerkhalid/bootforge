@@ -22,6 +22,8 @@ pub struct ToolsState {
     pub backup_out: Option<PathBuf>,
     /// Free bytes on the volume the backup goes to, when known.
     pub backup_free: Option<u64>,
+    /// Write the backup as `.img.gz`.
+    pub backup_gzip: bool,
     pub restore_image: ImageSlot,
     pub restore_disk: Option<DiskIdentity>,
     pub restore_verify: bool,
@@ -35,6 +37,7 @@ impl ToolsState {
             backup_disk: None,
             backup_out: None,
             backup_free: None,
+            backup_gzip: false,
             restore_image: ImageSlot::Empty,
             restore_disk: None,
             restore_verify: settings.verify,
@@ -187,12 +190,39 @@ impl App {
                             }
                         });
                     });
+                    let before = self.tools.backup_gzip;
+                    widgets::checkbox(
+                        ui,
+                        &mut self.tools.backup_gzip,
+                        "Compress (.img.gz): smaller, but slower",
+                    );
+                    let gzip = self.tools.backup_gzip;
+                    if gzip != before {
+                        // Never slip onto an existing file the save dialog
+                        // did not ask about: then a name is chosen again.
+                        let demo = self.demo;
+                        self.tools.backup_out = self
+                            .tools
+                            .backup_out
+                            .take()
+                            .map(|out| logic::backup_name(&out, gzip))
+                            .filter(|out| demo || !out.exists());
+                    }
                     let mut enough = true;
                     if let Some(d) = &disk {
                         match self.tools.backup_free {
                             Some(free) if self.tools.backup_out.is_some() => {
-                                enough = free >= d.size;
-                                if enough {
+                                enough = gzip || free >= d.size;
+                                if gzip {
+                                    parts::hint(
+                                        ui,
+                                        &format!(
+                                            "Empty areas take almost no space; the image is at most about {}. {} is free at that location.",
+                                            human_size(d.size),
+                                            human_size(free)
+                                        ),
+                                    );
+                                } else if enough {
                                     parts::hint(
                                         ui,
                                         &format!(
@@ -214,6 +244,10 @@ impl App {
                                     );
                                 }
                             }
+                            _ if gzip => parts::hint(
+                                ui,
+                                "Empty areas of the drive take almost no space in the image.",
+                            ),
                             _ => parts::hint(
                                 ui,
                                 &format!(
@@ -271,15 +305,37 @@ impl App {
                 }
             })
             .collect();
+        let gzip = self.tools.backup_gzip;
         let picked = rfd::FileDialog::new()
             .set_title("Save the drive image as")
-            .add_filter("Disk image", &["img"])
-            .set_file_name(format!("{}-backup.img", suggested.trim_matches('-')))
+            .add_filter(
+                if gzip {
+                    "Compressed disk image"
+                } else {
+                    "Disk image"
+                },
+                &[if gzip { "gz" } else { "img" }],
+            )
+            .set_file_name(format!(
+                "{}-backup.img{}",
+                suggested.trim_matches('-'),
+                if gzip { ".gz" } else { "" }
+            ))
             .save_file();
-        if let Some(mut path) = picked {
-            if path.extension().is_none() {
-                path.set_extension("img");
+        if let Some(path) = picked {
+            let named = logic::backup_name(&path, gzip);
+            // The dialog has asked about replacing `path`, not about this one.
+            if named != path && named.exists() {
+                self.toast(
+                    format!(
+                        "{} already exists; choose another name.",
+                        logic::file_name(&named)
+                    ),
+                    true,
+                );
+                return;
             }
+            let path = named;
             self.tools.backup_free = path.parent().and_then(backend::free_space);
             self.tools.backup_out = Some(path);
             // A drive that holds the chosen file can no longer be the source.
@@ -307,7 +363,7 @@ impl App {
                 ui,
                 Icon::UPLOAD,
                 "Restore an image to a drive",
-                "Writes an .img backup (or any disk image) back to a drive, byte for byte.",
+                "Writes a backup (.img or .img.gz) or any disk image back to a drive, byte for byte.",
             );
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -378,7 +434,7 @@ impl App {
                             image_summary(ui, loaded, false);
                             parts::hint(
                                 ui,
-                                &format!("Image size: {}", logic::exact_size(loaded.info.size)),
+                                &format!("Image size: {}", logic::image_size(&loaded.info)),
                             );
                             let issues = plan::check_options(
                                 &loaded.info,

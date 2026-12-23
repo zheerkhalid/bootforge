@@ -4,6 +4,39 @@ All notable changes to BootForge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+### Added
+
+- **Compressed images can be written directly.** `.img.gz` and `.img.xz` files (Raspberry Pi and
+  many other systems are published this way), and hybrid ISOs packed the same way, no longer have
+  to be unpacked first. BootForge reads the whole file once before it touches the drive: a damaged
+  or incomplete download, or an image that is too large, is refused while the drive still has its
+  contents.
+- **Compressed backups.** "Compress (.img.gz)" under Drive tools makes the backup of a mostly empty
+  drive much smaller. "Restore" takes the file as it is.
+
+### Fixed
+
+- **Two sticks of the same model could be mistaken for each other.** Cheap drives often report the
+  same serial number, or none. If one was swapped for the other while the confirmation was open,
+  BootForge did not notice. It now also compares the partition table, both in the list and on the
+  opened drive right before the first write, and closes an open confirmation when the drive
+  changes.
+- **A failed or cancelled backup destroyed the older backup with the same name.** The new backup is
+  now written to a separate file and takes the name only when it is complete.
+- **"The drive may be partly written" was also shown when nothing had been written**, for example
+  when an image was too large or the job was cancelled early. The message now says what really
+  happened.
+- A damaged settings file silently reset all settings. The readable ones are now kept, you are
+  told, and the old file is saved as `settings.damaged.json`. Settings are also saved in a way that
+  a crash cannot cut short.
+- The check that the image is not stored on the drive to be erased now follows folder links and
+  substituted drive letters.
+- Archives (`.zip`, `.7z`, `.zst`, ...) could be written to a drive as they are, which never gives
+  a usable drive. They are now refused with the reason.
+- A drive backup now checks once more, on the opened drive, that it reads the drive you chose.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed
@@ -80,5 +113,6 @@ First release.
   again right before the first write.
 - Log page with saved logs, dark and light theme, demo mode, installer and portable build.
 
+[1.2.0]: https://github.com/zheerkhalid/bootforge/compare/v1.1.1...v1.2.0
 [1.1.0]: https://github.com/zheerkhalid/bootforge/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/zheerkhalid/bootforge/releases/tag/v1.0.0

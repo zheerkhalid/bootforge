@@ -193,7 +193,14 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
             }
         }
         ImageKind::DiskImage => "Raw disk image".to_string(),
+        ImageKind::Unknown if info.unusable.is_some() => "Compressed file".to_string(),
         ImageKind::Unknown => "Unrecognised file".to_string(),
+    };
+    let headline = match &info.packed {
+        Some(p) if info.unusable.is_none() => {
+            format!("{headline}, compressed ({})", p.format.label())
+        }
+        _ => headline,
     };
     match info.kind {
         ImageKind::Iso => {
@@ -228,7 +235,10 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
         badge(&mut badges, a.label(), Tone::Neutral);
     }
 
-    facts.push(("Size".into(), human_size(info.size)));
+    if info.packed.is_some() {
+        badge(&mut badges, "Compressed", Tone::Info);
+    }
+    facts.push(("Size".into(), size_text(info)));
     if !info.label.is_empty() {
         facts.push(("Volume label".into(), info.label.clone()));
     }
@@ -246,7 +256,9 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
         if let Some(v) = &info.udf {
             fs.push(format!("UDF {v}"));
         }
-        facts.push(("File systems".into(), fs.join(", ")));
+        if !fs.is_empty() {
+            facts.push(("File systems".into(), fs.join(", ")));
+        }
         let table = match (info.has_mbr, info.has_gpt) {
             (true, true) => "MBR and GPT (hybrid)",
             (true, false) => "MBR (hybrid)",
@@ -264,14 +276,16 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
         if !info.efi_loaders.is_empty() {
             boot.push(format!("UEFI files: {}", info.efi_loaders.join(", ")));
         }
-        facts.push((
-            "Boot entries".into(),
-            if boot.is_empty() {
-                "None found".into()
-            } else {
-                boot.join(" · ")
-            },
-        ));
+        if info.packed.is_none() {
+            facts.push((
+                "Boot entries".into(),
+                if boot.is_empty() {
+                    "None found".into()
+                } else {
+                    boot.join(" · ")
+                },
+            ));
+        }
         if info.file_count > 0 {
             facts.push((
                 "Contents".into(),
@@ -317,7 +331,10 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
     }
 
     // ---- image mode -------------------------------------------------------------
+    const UNPACK_FIRST: &str = "This ISO can only be used by copying its files, which is not possible while it is compressed. Unpack it and choose the .iso file.";
     let image_mode = match info.kind {
+        _ if info.unusable.is_some() => Err(info.unusable.clone().unwrap_or_default()),
+        ImageKind::Iso if !hybrid && info.packed.is_some() => Err(UNPACK_FIRST.to_string()),
         ImageKind::DiskImage => Ok(()),
         ImageKind::Unknown => {
             warnings.push(
@@ -340,6 +357,17 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
     // ---- file-copy mode ---------------------------------------------------------
     let mut wim = WimPlan::NotNeeded;
     let files_mode = (|| {
+        if let Some(reason) = &info.unusable {
+            return Err(reason.clone());
+        }
+        if info.packed.is_some() && info.kind == ImageKind::Iso {
+            return Err(if hybrid {
+                "File copy is not possible while the ISO is compressed; unpack it first."
+                    .to_string()
+            } else {
+                UNPACK_FIRST.to_string()
+            });
+        }
         if info.kind != ImageKind::Iso {
             return Err("File copy needs an ISO image; this file is written as it is.".to_string());
         }
@@ -415,6 +443,7 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
             Some(WriteMode::Files),
             "The ISO is not hybrid but contains UEFI boot files, so its files are copied to a FAT32 partition.".to_string(),
         ),
+        (Err(a), Err(b)) if a == b => (None, a.clone()),
         (Err(a), Err(b)) => (None, format!("{a} {b}")),
     };
 
@@ -456,6 +485,20 @@ pub fn advise(info: &ImageInfo, env: &Env) -> Advice {
     }
 }
 
+/// "3.8 GB", or for a compressed image both sizes.
+pub fn size_text(info: &ImageInfo) -> String {
+    match &info.packed {
+        None => human_size(info.size),
+        Some(p) => format!(
+            "{}{} unpacked ({} {} file)",
+            if p.size_known { "" } else { "about " },
+            human_size(info.size),
+            human_size(p.file_size),
+            p.format.label()
+        ),
+    }
+}
+
 /// The options a fresh selection starts with.
 pub fn default_options(advice: &Advice, settings: &Settings) -> WriteOptions {
     let mode = advice.recommended.unwrap_or(WriteMode::Image);
@@ -477,7 +520,7 @@ pub fn default_options(advice: &Advice, settings: &Settings) -> WriteOptions {
 /// Bytes the drive must have for this image and these options.
 pub fn required_bytes(info: &ImageInfo, opts: &WriteOptions) -> u64 {
     match opts.mode {
-        WriteMode::Image => info.size,
+        WriteMode::Image => info.min_size(),
         WriteMode::Files => {
             // Files, slack of one 32 KiB cluster per file and directory entry
             // overhead, the two FATs, reserved areas and partition alignment.
@@ -541,7 +584,7 @@ pub fn check_options(
             text,
         })
     };
-    if opts.mode == WriteMode::Image {
+    if opts.mode == WriteMode::Image && info.packed.is_none() {
         match opts.target {
             TargetSystem::Bios if !advice.image_boots_bios && info.kind == ImageKind::Iso => warn(
                 "This image has no BIOS boot entry; it will probably start only on UEFI systems.".to_string(),
@@ -737,6 +780,7 @@ mod tests {
             scheme: None,
             partitions: vec![],
             is_system: false,
+            layout: "mbr:1".into(),
             holds_program: false,
             read_only: false,
             offline: false,

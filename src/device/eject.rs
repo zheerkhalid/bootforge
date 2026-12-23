@@ -186,7 +186,8 @@ mod tests {
     /// Read-only lookup of a device node; nothing is ejected.
     #[test]
     fn the_disk_holding_the_temp_folder_has_a_device_node() {
-        let Some(number) = super::super::collect::disk_number_of_path(&std::env::temp_dir()) else {
+        let temp = super::super::collect::disks_of_path(&std::env::temp_dir());
+        let Some(&number) = temp.first() else {
             return;
         };
         assert!(find_disk_devinst(number).is_some());

@@ -49,11 +49,12 @@ pub fn list_disks() -> Result<Vec<Disk>> {
     Ok(assemble::assemble(&disks, &volumes, &facts))
 }
 
-/// The number of the physical disk a local file or folder is stored on
-/// (the first one, for volumes spanning several disks). `None` for network
-/// paths and paths that do not resolve to a disk-backed volume. Read-only.
-pub fn disk_of_path(path: &Path) -> Option<u32> {
-    collect::disk_number_of_path(path)
+/// The numbers of the physical disks a local file or folder is stored on
+/// (several for a spanned volume), with links and SUBST drives followed.
+/// Empty for network paths and paths that do not resolve to a disk-backed
+/// volume. Read-only.
+pub fn disks_of_path(path: &Path) -> Vec<u32> {
+    collect::disks_of_path(path)
 }
 
 /// Shorthand for [`RawDisk::open_for_write`].
@@ -62,8 +63,8 @@ pub fn open_for_write(clearance: &Clearance) -> Result<RawDisk> {
 }
 
 /// Shorthand for [`RawDisk::open_for_read`].
-pub fn open_for_read(number: u32) -> Result<RawDisk> {
-    RawDisk::open_for_read(number)
+pub fn open_for_read(disk: &Disk) -> Result<RawDisk> {
+    RawDisk::open_for_read(disk)
 }
 
 #[cfg(test)]
@@ -89,10 +90,11 @@ mod tests {
             assert_eq!(d.model, d.model.trim());
         }
         // The disk holding the temp folder is in the list.
-        let temp = disk_of_path(&std::env::temp_dir()).expect("temp folder is on a disk");
-        assert!(disks.iter().any(|d| d.number == temp));
+        let temp = disks_of_path(&std::env::temp_dir());
+        assert!(!temp.is_empty());
+        assert!(temp.iter().all(|n| disks.iter().any(|d| d.number == *n)));
         // The test executable lives on a local disk, which is flagged.
-        if disk_of_path(&std::env::current_exe().unwrap()).is_some() {
+        if !disks_of_path(&std::env::current_exe().unwrap()).is_empty() {
             assert!(disks.iter().any(|d| d.holds_program));
         }
         // No drive letter is claimed by two disks.
@@ -109,9 +111,6 @@ mod tests {
 
     #[test]
     fn network_and_missing_paths_have_no_disk() {
-        assert_eq!(
-            disk_of_path(Path::new("\\\\server\\share\\image.iso")),
-            None
-        );
+        assert!(disks_of_path(Path::new("\\\\server\\share\\image.iso")).is_empty());
     }
 }

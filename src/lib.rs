@@ -4,6 +4,7 @@
 //! only parses the command line and opens the window.
 pub mod backend;
 pub mod blockdev;
+pub mod compress;
 pub mod demo;
 pub mod device;
 pub mod engine;

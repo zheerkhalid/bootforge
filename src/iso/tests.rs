@@ -1234,8 +1234,6 @@ fn inspect_unrecognised_input() {
     assert!(info.notes[0].contains("shorter than one sector"));
 
     for (magic, name) in [
-        (&[0x1F, 0x8B, 8, 0][..], "gzip"),
-        (&[0xFD, b'7', b'z', b'X', b'Z', 0][..], "xz"),
         (&[0x28, 0xB5, 0x2F, 0xFD][..], "zstd"),
         (&b"PK\x03\x04"[..], "zip"),
         (&b"BZh9"[..], "bzip2"),
@@ -1247,12 +1245,25 @@ fn inspect_unrecognised_input() {
             let info = inspect_bytes(bytes);
             assert_eq!(info.kind, ImageKind::Unknown);
             assert!(
-                info.notes
+                info.unusable
                     .iter()
                     .any(|n| n.contains(name) && n.contains("decompressed")),
                 "{name}: {:?}",
-                info.notes
+                info.unusable
             );
+        }
+    }
+    // Formats BootForge unpacks itself, with garbage after the magic.
+    for magic in [
+        &[0x1F, 0x8B, 8, 0][..],
+        &[0xFD, b'7', b'z', b'X', b'Z', 0][..],
+    ] {
+        for len in [magic.len(), 100_000] {
+            let mut bytes = pattern(len, 3, 1);
+            bytes[..magic.len()].copy_from_slice(magic);
+            let info = inspect_bytes(bytes);
+            assert_eq!(info.kind, ImageKind::Unknown);
+            assert!(info.unusable.unwrap().contains("damaged"));
         }
     }
 
@@ -1266,6 +1277,48 @@ fn inspect_unrecognised_input() {
     }
     let info = inspect_bytes(vec![0u8; 100_000]);
     assert_eq!(info.kind, ImageKind::Unknown);
+}
+
+#[test]
+fn inspect_compressed_images() {
+    use crate::compress::tests::{gzip, xz};
+    use crate::model::{PackFormat, WriteMode};
+    use crate::plan::{advise, Env};
+    // A hybrid ISO can be written; a plain one needs its files, so it has to
+    // be unpacked first.
+    let hybrid = sample_linux_hybrid();
+    for (file, format) in [
+        (gzip(&hybrid), PackFormat::Gzip),
+        (xz(&hybrid), PackFormat::Xz),
+    ] {
+        let info = inspect_bytes(file.clone());
+        let packed = info.packed.clone().unwrap();
+        assert_eq!(
+            (packed.format, packed.file_size),
+            (format, file.len() as u64)
+        );
+        assert_eq!(info.size, hybrid.len() as u64);
+        assert!(info.is_hybrid() && info.unusable.is_none());
+        let a = advise(&info, &Env::default());
+        assert_eq!(a.recommended, Some(WriteMode::Image));
+        assert!(a.files_mode.unwrap_err().contains("npack"));
+        assert!(a.facts[0].1.contains(format.label()), "{:?}", a.facts[0]);
+    }
+    let plain = IsoBuilder::new("PLAIN")
+        .file("EFI/BOOT/BOOTX64.EFI", fake_efi_binary(Arch::X64))
+        .build();
+    let a = advise(&inspect_bytes(gzip(&plain)), &Env::default());
+    assert_eq!(a.recommended, None);
+    assert!(a.image_mode.unwrap_err().contains("npack"));
+
+    // An archive of files is not an image.
+    let mut tar = vec![0u8; 10_240];
+    tar[257..262].copy_from_slice(b"ustar");
+    let info = inspect_bytes(gzip(&tar));
+    assert!(info.unusable.as_ref().unwrap().contains("tar"));
+    let a = advise(&info, &Env::default());
+    assert_eq!(a.recommended, None);
+    assert!(a.image_mode.is_err() && a.files_mode.is_err());
 }
 
 #[test]

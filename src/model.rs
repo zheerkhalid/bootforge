@@ -93,6 +93,8 @@ pub struct Disk {
     /// `None` for an uninitialised / unpartitioned disk.
     pub scheme: Option<Scheme>,
     pub partitions: Vec<Partition>,
+    /// Identifies the partition table (see [`DiskIdentity::layout`]).
+    pub layout: String,
     /// Holds the Windows folder, the boot/system partition, a page file or a
     /// hibernation file. Such a disk is never written.
     pub is_system: bool,
@@ -130,6 +132,7 @@ impl Disk {
             serial: self.serial.clone(),
             model: self.model.clone(),
             size: self.size,
+            layout: self.layout.clone(),
         }
     }
 }
@@ -141,6 +144,10 @@ pub struct DiskIdentity {
     pub serial: String,
     pub model: String,
     pub size: u64,
+    /// Partition style, disk signature or GUID and the extents of the
+    /// partitions. Many cheap sticks share one serial number (or have none);
+    /// this tells two of them apart.
+    pub layout: String,
 }
 
 // --------------------------------------------------------------------------------------
@@ -232,6 +239,33 @@ pub struct WindowsInfo {
     pub has_answer_file: bool,
 }
 
+/// Compression formats BootForge unpacks while writing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackFormat {
+    Gzip,
+    Xz,
+}
+
+impl PackFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            PackFormat::Gzip => "gzip",
+            PackFormat::Xz => "xz",
+        }
+    }
+}
+
+/// How an image is compressed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packed {
+    pub format: PackFormat,
+    /// Size of the compressed file.
+    pub file_size: u64,
+    /// The unpacked size is exact (else it is an estimate that is checked
+    /// before anything is written).
+    pub size_known: bool,
+}
+
 /// What the inspector found out about an image file. Facts only: what to do
 /// with them is decided in `plan`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +300,11 @@ pub struct ImageInfo {
     pub total_file_bytes: u64,
     /// Largest file: path and size.
     pub largest_file: Option<(String, u64)>,
+    /// The file is a compressed image that BootForge unpacks while writing;
+    /// `size` and everything else describe the unpacked image.
+    pub packed: Option<Packed>,
+    /// Why the file cannot be written at all (an archive, say).
+    pub unusable: Option<String>,
     /// Things worth telling the user (truncated image, odd structures, ...).
     pub notes: Vec<String>,
 }
@@ -293,8 +332,22 @@ impl ImageInfo {
             file_count: 0,
             total_file_bytes: 0,
             largest_file: None,
+            packed: None,
+            unusable: None,
             notes: Vec::new(),
         }
+    }
+
+    /// Bytes a drive must have at the very least for the raw image.
+    pub fn min_size(&self) -> u64 {
+        match &self.packed {
+            Some(p) if !p.size_known => crate::compress::at_least(p.file_size),
+            _ => self.size,
+        }
+    }
+    /// Size of the file on disk.
+    pub fn file_size(&self) -> u64 {
+        self.packed.as_ref().map_or(self.size, |p| p.file_size)
     }
 
     /// An ISO that also carries a partition table, so it boots when written raw.
@@ -487,6 +540,7 @@ mod tests {
             scheme: None,
             partitions: vec![],
             is_system: false,
+            layout: String::new(),
             holds_program: false,
             read_only: false,
             offline: false,

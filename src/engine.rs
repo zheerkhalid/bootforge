@@ -55,7 +55,8 @@ pub enum Job {
         disk: DiskIdentity,
         options: WriteOptions,
     },
-    /// Read a whole drive into an image file.
+    /// Read a whole drive into an image file (compressed when its name ends
+    /// in `.gz`).
     Backup { disk: DiskIdentity, out: PathBuf },
     /// Clean the drive and give it one empty partition.
     Reset {
@@ -101,6 +102,9 @@ impl Job {
         match self {
             Job::Write { info, options, .. } => {
                 s.push(Stage::Locking);
+                if info.packed.is_some() {
+                    s.push(Stage::CheckingImage);
+                }
                 if options.bad_block_check {
                     s.push(Stage::BadBlocks);
                 }
@@ -154,6 +158,8 @@ pub enum Stage {
     Checking,
     /// Locking and dismounting the volumes on the drive.
     Locking,
+    /// Unpacking a compressed image once without writing anything.
+    CheckingImage,
     BadBlocks,
     SplittingWim,
     Partitioning,
@@ -171,6 +177,7 @@ impl Stage {
         match self {
             Stage::Checking => "Checking the drive",
             Stage::Locking => "Locking the drive",
+            Stage::CheckingImage => "Checking the compressed image",
             Stage::BadBlocks => "Checking for bad blocks",
             Stage::SplittingWim => "Splitting install.wim",
             Stage::Partitioning => "Partitioning",
@@ -363,7 +370,7 @@ pub fn start_demo(job: Job, wake: impl Fn() + Send + 'static) -> JobHandle {
             let (steps, bytes) = match stage {
                 Stage::WritingImage | Stage::CopyingFiles | Stage::ReadingDrive => (160, total),
                 Stage::Verifying | Stage::BadBlocks => (100, total),
-                Stage::SplittingWim => (60, total),
+                Stage::SplittingWim | Stage::CheckingImage => (60, total),
                 Stage::Formatting => (12, 0),
                 _ => (6, 0),
             };
@@ -461,6 +468,7 @@ mod tests {
             serial: "X".into(),
             model: "M".into(),
             size: 1 << 30,
+            layout: String::new(),
         };
         let info = ImageInfo::new(PathBuf::from("a.iso"), 1 << 20);
         let mut options = WriteOptions::default();
@@ -515,6 +523,7 @@ mod tests {
             serial: "X".into(),
             model: "M".into(),
             size: 1 << 30,
+            layout: String::new(),
         };
         let h = start_demo(
             Job::Reset {

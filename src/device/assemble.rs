@@ -52,6 +52,8 @@ pub(crate) struct DiskFacts {
     pub sector_size: u32,
     pub scheme: Option<Scheme>,
     pub partitions: Vec<PartitionFacts>,
+    /// See [`layout_id`].
+    pub layout: String,
     pub offline: bool,
     pub read_only: bool,
 }
@@ -253,6 +255,26 @@ pub(crate) fn parse_layout(b: &[u8]) -> Option<(Option<Scheme>, Vec<PartitionFac
         scheme
     };
     Some((scheme, partitions))
+}
+
+/// A short text that identifies a partition table: its style, the disk
+/// signature (MBR) or disk GUID (GPT) and where the partitions are. Two
+/// drives of the same model hardly ever share it, which is what tells them
+/// apart when they report the same serial number, or none.
+pub(crate) fn layout_id(b: &[u8]) -> String {
+    let id = match u32_at(b, 0) {
+        Some(0) => format!("mbr:{:08x}", u32_at(b, 8).unwrap_or(0)),
+        Some(1) => format!(
+            "gpt:{}",
+            b.get(8..24).and_then(format_guid).unwrap_or_default()
+        ),
+        _ => return "raw".into(),
+    };
+    let parts = parse_layout(b).map(|(_, p)| p).unwrap_or_default();
+    parts.iter().fold(id, |mut text, p| {
+        text.push_str(&format!(",{:x}+{:x}", p.offset, p.size));
+        text
+    })
 }
 
 /// Decodes a `VOLUME_DISK_EXTENTS`.
@@ -587,6 +609,7 @@ pub(crate) fn assemble(
                 },
                 scheme: d.scheme,
                 partitions: partitions_of(d, volumes),
+                layout: d.layout.clone(),
                 is_system,
                 holds_program: program.contains(&d.number),
                 read_only: d.read_only,
@@ -972,6 +995,20 @@ mod tests {
         assert_eq!(parse_layout(&empty).unwrap(), (Some(Scheme::Mbr), vec![]));
         // RAW.
         assert_eq!(parse_layout(&layout(2, 0, &[])).unwrap(), (None, vec![]));
+    }
+
+    #[test]
+    fn layout_ids_tell_twins_apart() {
+        let table = |sig, size| layout(0, sig, &[(1, MIB, size, Entry::Mbr(0x0C))]);
+        let a = layout_id(&table(0x1234_5678, 14 * GIB));
+        assert_eq!(a, "mbr:12345678,100000+380000000");
+        assert_ne!(a, layout_id(&table(0x1234_5679, 14 * GIB)));
+        assert_ne!(a, layout_id(&table(0x1234_5678, 15 * GIB)));
+        let mut gpt = layout(1, 0, &[(1, MIB, GIB, Entry::Gpt(DATA))]);
+        gpt[8..24].copy_from_slice(&guid_bytes(ESP));
+        assert_eq!(layout_id(&gpt), format!("gpt:{ESP},100000+40000000"));
+        assert_eq!(layout_id(&layout(2, 0, &[])), "raw");
+        assert_eq!(layout_id(&[]), "raw");
     }
 
     #[test]

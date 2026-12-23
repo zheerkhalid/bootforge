@@ -4,8 +4,9 @@
 
 use super::{fatmini, hybrid, read_bytes, wim, Entry, IsoImage};
 use crate::blockdev::{FileSource, ReadAt};
+use crate::compress;
 use crate::error::{Error, Result};
-use crate::model::{Arch, BootPlatform, ImageInfo, ImageKind, WindowsInfo};
+use crate::model::{Arch, BootPlatform, ImageInfo, ImageKind, PackFormat, Packed, WindowsInfo};
 use std::path::Path;
 
 const TRUNCATED_NOTE: &str =
@@ -40,8 +41,12 @@ pub fn inspect_source(path: &Path, mut src: Box<dyn ReadAt>) -> Result<ImageInfo
         &mut head[..head_len],
         "the start of the file",
     )?;
-    if let Some(format) = compressed_format(&head[..head_len]) {
-        info.notes.push(format!(
+    if let Some(format) = compress::detect(&head[..head_len]) {
+        inspect_packed(&mut info, format, src);
+        return Ok(info);
+    }
+    if let Some(format) = archive_format(&head[..head_len]) {
+        info.unusable = Some(format!(
             "This is a compressed file ({format}); it must be decompressed before it can be written."
         ));
         return Ok(info);
@@ -78,14 +83,7 @@ pub fn inspect_source(path: &Path, mut src: Box<dyn ReadAt>) -> Result<ImageInfo
                         "The image is a single {fs} volume without a partition table."
                     ));
                 }
-                let end = info
-                    .partitions
-                    .iter()
-                    .filter(|p| p.kind != "GPT protective")
-                    .map(|p| p.offset.saturating_add(p.size))
-                    .max()
-                    .unwrap_or(0);
-                if end > size {
+                if partitions_end(&info) > size {
                     info.notes.push(TRUNCATED_NOTE.to_string());
                 }
             } else {
@@ -99,14 +97,108 @@ pub fn inspect_source(path: &Path, mut src: Box<dyn ReadAt>) -> Result<ImageInfo
     Ok(info)
 }
 
-/// Names the compression or archive container a file starts with.
-fn compressed_format(head: &[u8]) -> Option<&'static str> {
+/// The beginning of an unpacked image. Reads beyond it fail.
+struct Head {
+    data: Vec<u8>,
+    size: u64,
+}
+
+impl ReadAt for Head {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let at = usize::try_from(offset).ok();
+        let piece = at.and_then(|a| self.data.get(a..a.checked_add(buf.len())?));
+        buf.copy_from_slice(piece.ok_or(std::io::ErrorKind::UnexpectedEof)?);
+        Ok(())
+    }
+}
+
+/// Inspects a compressed image: only its first MiB is unpacked, which holds
+/// the partition table.
+fn inspect_packed(info: &mut ImageInfo, format: PackFormat, mut src: Box<dyn ReadAt>) {
+    const HEAD: usize = 1024 * 1024;
+    let file_size = src.size();
+    let stated = match format {
+        PackFormat::Xz => compress::xz_size(src.as_mut()),
+        PackFormat::Gzip => None,
+    };
+    let estimate = compress::gzip_estimate(src.as_mut()).filter(|_| format == PackFormat::Gzip);
+    let data = match compress::unpacked_head(format, src, HEAD) {
+        Ok(d) => d,
+        Err(e) => {
+            info.unusable = Some(e.to_string());
+            return;
+        }
+    };
+    // A short image is known completely.
+    let whole = (data.len() < HEAD).then_some(data.len() as u64);
+    let known = whole.or(stated);
+    let size = known
+        .or(estimate)
+        .unwrap_or(file_size)
+        .max(data.len() as u64);
+    info.size = size;
+    info.packed = Some(Packed {
+        format,
+        file_size,
+        size_known: known.is_some(),
+    });
+    if data.is_empty() {
+        info.unusable = Some("The compressed file is empty.".to_string());
+        return;
+    }
+    if data.get(257..262) == Some(b"ustar") {
+        info.unusable = Some(
+            "This is a compressed archive of files (tar), not a disk image; unpack it and choose the image inside."
+                .to_string(),
+        );
+        return;
+    }
+    let volume = hybrid::boot_sector_fs(&data);
+    let mut head = Head { data, size };
+    let tables = hybrid::detect(&mut head);
+    info.has_mbr = tables.has_mbr;
+    info.has_gpt = tables.has_gpt;
+    info.partitions = tables.partitions;
+    if looks_like_iso(&mut head) {
+        // Its files are out of reach, but a hybrid ISO is written as it is.
+        info.kind = ImageKind::Iso;
+        return;
+    }
+    if !(info.has_mbr || info.has_gpt || volume.is_some()) {
+        info.notes.push(
+            "The unpacked data is not a recognised ISO or disk image; it can only be written as it is."
+                .to_string(),
+        );
+        return;
+    }
+    info.kind = ImageKind::DiskImage;
+    if let Some(fs) = volume {
+        info.notes.push(format!(
+            "The image is a single {fs} volume without a partition table."
+        ));
+    }
+    if info.packed.as_ref().is_some_and(|p| p.size_known) && partitions_end(info) > size {
+        info.notes.push(TRUNCATED_NOTE.to_string());
+    }
+}
+
+/// Where the last partition of the image ends.
+fn partitions_end(info: &ImageInfo) -> u64 {
+    info.partitions
+        .iter()
+        .filter(|p| p.kind != "GPT protective")
+        .map(|p| p.offset.saturating_add(p.size))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Names the archive or compression format of a file BootForge cannot unpack.
+fn archive_format(head: &[u8]) -> Option<&'static str> {
     let is = |magic: &[u8]| head.starts_with(magic);
-    if is(&[0x1F, 0x8B]) {
-        Some("gzip")
-    } else if is(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
-        Some("xz")
-    } else if is(&[0x28, 0xB5, 0x2F, 0xFD]) {
+    if is(&[0x28, 0xB5, 0x2F, 0xFD]) {
         Some("zstd")
     } else if is(b"PK\x03\x04") || is(b"PK\x05\x06") {
         Some("zip")

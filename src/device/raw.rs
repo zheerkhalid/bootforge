@@ -6,7 +6,7 @@
 //! 1. The caller must hold a [`Clearance`], which only `safety::clear` can
 //!    create after every rule passed on a fresh enumeration.
 //! 2. `\\.\PhysicalDriveN` is opened and, before anything else happens, the
-//!    size, sector size, model and serial number are read back *from that
+//!    size, sector size, model, serial number and partition table are read back *from that
 //!    very handle* and compared with the clearance. If the stick was swapped
 //!    between the confirmation and this moment, the handle is closed and
 //!    nothing has been touched.
@@ -24,13 +24,15 @@
 //! partition table; `finish` asks it to re-read the table at the very end.
 
 use super::assemble::{tidy_serial, tidy_text, VolumeFacts};
-use super::collect::{collect_system_facts, collect_volumes, query_device_strings, query_geometry};
+use super::collect::{
+    collect_system_facts, collect_volumes, query_device_strings, query_geometry, query_layout_id,
+};
 use super::eject::eject_disk;
 use super::win::{ioctl, open_device, physical_drive_path, win_err, Handle};
 use crate::blockdev::BlockDevice;
 use crate::error::{Error, Result};
-use crate::model::DiskIdentity;
-use crate::safety::{Clearance, Refusal};
+use crate::model::{Disk, DiskIdentity};
+use crate::safety::{Clearance, Refusal, LAYOUT_CHANGED};
 use crate::util::human_size;
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::io;
@@ -262,6 +264,37 @@ fn lock_and_dismount(volume: &VolumeFacts) -> Result<LockedVolume> {
     Ok(locked)
 }
 
+/// Whether the device behind this very handle still is the confirmed one.
+/// Returns its size and sector size.
+fn verify_identity(
+    disk: &Handle,
+    expected: &DiskIdentity,
+    expected_sector: u32,
+) -> Result<(u64, u32)> {
+    let changed = |what: &str| Error::from(Refusal::Changed(what.to_string()));
+    let strings =
+        query_device_strings(disk).map_err(|_| changed("its identity could not be read back"))?;
+    let (size, sector) =
+        query_geometry(disk).map_err(|_| changed("its size could not be read back"))?;
+    if let Some(what) = identity_difference(
+        expected,
+        expected_sector,
+        &strings.product,
+        &strings.serial,
+        size,
+        sector,
+    ) {
+        return Err(Refusal::Changed(what).into());
+    }
+    if query_layout_id(disk) != expected.layout {
+        return Err(changed(LAYOUT_CHANGED));
+    }
+    if sector == 0 || size == 0 || size % sector as u64 != 0 {
+        return Err(changed("it reports an unusable size"));
+    }
+    Ok((size, sector))
+}
+
 // --------------------------------------------------------------------------------------
 // RawDisk
 // --------------------------------------------------------------------------------------
@@ -313,24 +346,7 @@ impl RawDisk {
         // 2. Before anything else: is the device behind this handle still the
         //    one that was confirmed? Disk numbers are reused when sticks are
         //    swapped, so the number alone proves nothing.
-        let changed = |what: &str| Error::from(Refusal::Changed(what.to_string()));
-        let strings = query_device_strings(&disk)
-            .map_err(|_| changed("its identity could not be read back"))?;
-        let (size, sector) =
-            query_geometry(&disk).map_err(|_| changed("its size could not be read back"))?;
-        if let Some(what) = identity_difference(
-            clearance.identity(),
-            clearance.sector_size(),
-            &strings.product,
-            &strings.serial,
-            size,
-            sector,
-        ) {
-            return Err(Refusal::Changed(what).into());
-        }
-        if sector == 0 || size == 0 || size % sector as u64 != 0 {
-            return Err(changed("it reports an unusable size"));
-        }
+        let (size, sector) = verify_identity(&disk, clearance.identity(), clearance.sector_size())?;
 
         // 3. Find every volume on the disk, by volume GUID path (this also
         //    covers partitions without a drive letter).
@@ -340,6 +356,12 @@ impl RawDisk {
         // Belt and braces: independent of the clearance, never lock or
         // dismount the volume Windows or this program runs from.
         let facts = collect_system_facts();
+        if facts.windows_volume.is_none() {
+            return Err(Error::Refused(
+                "Windows did not say which volume it runs from, so the drive cannot be ruled out"
+                    .into(),
+            ));
+        }
         let protected = [facts.windows_volume, facts.program_volume];
         if let Some(v) = protected_volume(&targets, &protected) {
             return Err(Error::Refused(format!(
@@ -366,33 +388,25 @@ impl RawDisk {
         })
     }
 
-    /// Opens a disk read-only (for drive backups). Nothing is locked or
-    /// dismounted and `write_at` fails with `PermissionDenied`.
+    /// Opens a disk read-only (for drive backups) and verifies, like
+    /// [`RawDisk::open_for_write`], that it still is the given one. Nothing
+    /// is locked or dismounted and `write_at` fails with `PermissionDenied`.
     ///
     /// Requires an elevated process.
-    pub fn open_for_read(number: u32) -> Result<RawDisk> {
+    pub fn open_for_read(expected: &Disk) -> Result<RawDisk> {
+        let number = expected.number;
         let disk = open_device(
             &physical_drive_path(number),
             GENERIC_READ.0,
             FILE_FLAG_NO_BUFFERING,
         )
         .map_err(|e| open_failure(number, false, e))?;
-        let (size, sector) = query_geometry(&disk).map_err(|e| {
-            Error::io(
-                format!("Could not read the size of disk {number} (no medium?)"),
-                e,
-            )
-        })?;
-        if sector == 0 {
-            return Err(Error::invalid(format!(
-                "Disk {number} reports a sector size of zero."
-            )));
-        }
+        let (size, sector) = verify_identity(&disk, &expected.identity(), expected.sector_size)?;
         Ok(RawDisk {
             volumes: Vec::new(),
             disk,
             number,
-            size: size - size % sector as u64,
+            size,
             sector,
             writable: false,
             bounce: AlignedBuf::new(transfer_len(sector), BUFFER_ALIGN),
@@ -624,6 +638,7 @@ mod tests {
             serial: "KESTRL01".into(),
             model: "Flash 3.1".into(),
             size: 32_000_000_000,
+            layout: "mbr:1".into(),
         }
     }
 
@@ -727,10 +742,13 @@ mod tests {
     /// before reaching the system.
     #[test]
     fn read_only_open_never_writes() {
-        let Some(number) = super::super::collect::disk_number_of_path(&std::env::temp_dir()) else {
+        let temp = super::super::collect::disks_of_path(&std::env::temp_dir());
+        let disks = super::super::list_disks().unwrap();
+        let Some(known) = disks.iter().find(|d| temp.contains(&d.number)) else {
             return;
         };
-        match RawDisk::open_for_read(number) {
+        let number = known.number;
+        match RawDisk::open_for_read(known) {
             Err(e) => assert!(e.to_string().contains("administrator"), "{e}"),
             Ok(mut disk) => {
                 assert_eq!(disk.number(), number);
@@ -750,6 +768,8 @@ mod tests {
     #[test]
     fn a_missing_disk_cannot_be_opened() {
         // Disk numbers this high do not exist.
-        assert!(RawDisk::open_for_read(9_999).is_err());
+        let mut disk = crate::demo::disks().remove(2);
+        disk.number = 9_999;
+        assert!(RawDisk::open_for_read(&disk).is_err());
     }
 }

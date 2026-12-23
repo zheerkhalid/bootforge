@@ -21,7 +21,7 @@ Pick an image, pick a drive, and BootForge tells you what the image is, which wr
   <img alt="Verify" src="https://img.shields.io/badge/verify-after%20writing-7ED321?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-233%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-246%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -60,7 +60,7 @@ Pick an image, pick a drive, and BootForge tells you what the image is, which wr
 <td width="50%" valign="top">
 
 ### ✍️ Two write modes
-- **Image mode:** byte-for-byte, for hybrid Linux ISOs and `.img` files
+- **Image mode:** byte-for-byte, for hybrid Linux ISOs and `.img` files, also compressed (`.img.gz`, `.img.xz`)
 - **File copy mode:** GPT or MBR, FAT32, files extracted from the ISO, for UEFI boot
 - Splits a Windows `install.wim` larger than 4 GB using the DISM tool already on your PC
 - **Windows Setup options:** skip the TPM, Secure Boot and RAM checks of Windows 11, set up with a local account, skip the privacy questions
@@ -73,7 +73,7 @@ Pick an image, pick a drive, and BootForge tells you what the image is, which wr
 <td valign="top">
 
 ### 🧰 Drive tools
-- Back up a USB drive to an image file, and restore it
+- Back up a USB drive to an image file (optionally compressed), and restore it
 - Reset a drive to a normal empty one (FAT32 or exFAT)
 - Bad-block check that also detects fake-capacity drives
 - Log pane with saved logs
@@ -101,9 +101,10 @@ By design; none has been booted on real hardware yet.
 | Windows 10 / 11 setup ISO | File copy | UEFI boot |
 | Linux ISO | File copy | UEFI boot, if the distribution tolerates a file copy |
 | Raw `.img` disk image | Image | Written as is |
+| Compressed `.img.gz` / `.img.xz` | Image | Checked, then unpacked while writing |
 | Non-hybrid, BIOS-only ISO | none | Cannot be made bootable |
 
-Not supported in this version: BIOS/CSM boot from copied files, NTFS targets, any single file over 4 GB other than a splittable `install.wim`, persistence, multi-boot, and compressed (`.gz`, `.xz`) images. See [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md).
+Not supported in this version: BIOS/CSM boot from copied files, NTFS targets, any single file over 4 GB other than a splittable `install.wim`, persistence, multi-boot, and other compressed formats (`.zip`, `.zst`, `.bz2`, `.7z`). See [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md).
 
 ## 🖼️ Screenshots
 
@@ -155,9 +156,9 @@ Writing a drive erases it, so the design makes the wrong drive hard to pick:
 
 - **Only removable USB drives are listed.** Internal disks, the Windows disk, the disk BootForge runs from, the disk holding the image, and very large drives are hidden and refused by the engine itself, not only by the window.
 - **A confirmation names the drive:** model, size, drive letters and volume labels that will be erased, with an "I understand" tick box.
-- **The drive is re-checked** immediately before the first write, in case drives were swapped.
+- **The drive is re-checked** immediately before the first write, in case drives were swapped: number, size, model, serial number and partition table.
 - **Problems are caught first:** a file that cannot exist on FAT32, or a drive that is too small, stops the job before the drive is touched.
-- **If a write is cancelled or fails,** BootForge says the drive is half-written and points to the reset tool.
+- **If a write is cancelled or fails,** BootForge says whether anything was written yet, and points to the reset tool if the drive is half-written.
 
 ## 🏗️ Build from source
 

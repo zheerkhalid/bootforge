@@ -6,7 +6,7 @@
 //! device that is in use.
 
 use super::assemble::{
-    parse_device_descriptor, parse_device_number, parse_disk_attributes, parse_extents,
+    layout_id, parse_device_descriptor, parse_device_number, parse_disk_attributes, parse_extents,
     parse_geometry, parse_layout, DeviceStrings, DiskFacts, SystemFacts, VolumeFacts, LAYOUT_ENTRY,
     LAYOUT_HEADER,
 };
@@ -15,7 +15,7 @@ use super::win::{
 };
 use crate::sys::wide;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -123,6 +123,14 @@ fn query_layout(handle: &Handle) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Identifies the partition table of an open disk; empty when it cannot be
+/// read (exactly as [`disk_facts`] records it).
+pub(crate) fn query_layout_id(handle: &Handle) -> String {
+    query_layout(handle)
+        .map(|b| layout_id(&b))
+        .unwrap_or_default()
+}
+
 /// Collects everything about one disk from a query-only handle. Individual
 /// queries that fail leave their fields at the "unknown" defaults; the disk
 /// is still listed.
@@ -140,10 +148,12 @@ pub(crate) fn disk_facts(number: u32, handle: &Handle) -> DiskFacts {
         facts.sector_size = sector;
     }
     if facts.size > 0 {
-        if let Some((scheme, partitions)) = query_layout(handle).ok().and_then(|b| parse_layout(&b))
-        {
-            facts.scheme = scheme;
-            facts.partitions = partitions;
+        if let Ok(buffer) = query_layout(handle) {
+            facts.layout = layout_id(&buffer);
+            if let Some((scheme, partitions)) = parse_layout(&buffer) {
+                facts.scheme = scheme;
+                facts.partitions = partitions;
+            }
         }
     }
     if let Some((offline, read_only)) = ioctl_out(handle, IOCTL_DISK_GET_DISK_ATTRIBUTES, None, 16)
@@ -382,14 +392,32 @@ pub(crate) fn volume_of_path(path: &Path) -> Option<String> {
     Some(from_wide(&name))
 }
 
-/// The number of the first disk backing the volume `path` lives on.
-pub(crate) fn disk_number_of_path(path: &Path) -> Option<u32> {
-    let guid_path = volume_of_path(path)?;
-    let (extents, number) = volume_location(&guid_path).ok()?;
-    extents
-        .first()
-        .map(|e| e.disk)
-        .or(number.map(|(disk, _)| disk))
+/// Follows junctions, symbolic links and SUBST drives to the place a path
+/// really names. For something that does not exist yet, the nearest existing
+/// folder above it is resolved.
+fn resolve(path: &Path) -> PathBuf {
+    if local_path(&path.to_string_lossy()).is_none() {
+        // A network path is on no disk of this PC; do not wait for the server.
+        return path.to_path_buf();
+    }
+    path.ancestors()
+        .find_map(|p| std::fs::canonicalize(p).ok())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The numbers of all disks backing the volume `path` lives on.
+pub(crate) fn disks_of_path(path: &Path) -> Vec<u32> {
+    let location = volume_of_path(&resolve(path)).and_then(|v| volume_location(&v).ok());
+    let Some((extents, number)) = location else {
+        return Vec::new();
+    };
+    let mut disks: Vec<u32> = extents.iter().map(|e| e.disk).collect();
+    if let Some((disk, _)) = number {
+        disks.push(disk);
+    }
+    disks.sort_unstable();
+    disks.dedup();
+    disks
 }
 
 enum RegValue {
@@ -491,6 +519,31 @@ mod tests {
     }
 
     #[test]
+    fn links_are_followed_to_the_real_place() {
+        let dir = std::env::temp_dir().join(format!("bootforge-resolve-{}", std::process::id()));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("a.img"), b"x").unwrap();
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let want = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(resolve(&link.join("a.img")), want.join("a.img"));
+        // Not there yet (a backup about to be made): its folder counts.
+        assert_eq!(resolve(&link.join("new.img")), want);
+        assert_eq!(
+            disks_of_path(&link.join("new.img")),
+            disks_of_path(&std::env::temp_dir())
+        );
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_unreadable_marker_has_no_letter() {
         assert_eq!(super::super::assemble::page_file_letter(UNREADABLE), None);
     }
@@ -512,7 +565,7 @@ mod tests {
         assert!(!system.is_empty());
         assert!(!doubt, "a system volume could not be mapped to a disk");
         // The temp directory is on a local disk that the enumeration knows.
-        let temp_disk = disk_number_of_path(&std::env::temp_dir());
+        let temp_disk = disks_of_path(&std::env::temp_dir()).first().copied();
         assert!(temp_disk.is_some());
         let disks = collect_disks();
         assert!(disks.iter().any(|d| Some(d.number) == temp_disk));

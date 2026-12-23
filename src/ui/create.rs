@@ -198,7 +198,7 @@ impl App {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Windows setup discs, Linux live images and raw disk images",
+                                        "Windows setup discs, Linux live images and raw disk images, also as .img.gz or .img.xz",
                                     )
                                     .size(13.0)
                                     .color(p.muted),

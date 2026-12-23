@@ -218,6 +218,15 @@ pub fn listable(disks: &[Disk], policy: &Policy, needed_files: &[PathBuf]) -> (V
     (shown, hidden)
 }
 
+/// What is said when only the partition table differs.
+pub const LAYOUT_CHANGED: &str =
+    "its partitions are different: another drive of the same kind, or it was repartitioned";
+
+/// The same drive as far as its hardware tells, whatever is on it now.
+pub fn same_hardware(a: &DiskIdentity, b: &DiskIdentity) -> bool {
+    a.number == b.number && a.size == b.size && a.serial == b.serial && a.model == b.model
+}
+
 /// Compares the disk found now with the one the user confirmed.
 pub fn same_device(expected: &DiskIdentity, now: &Disk) -> Result<(), Refusal> {
     if expected.number != now.number {
@@ -235,6 +244,9 @@ pub fn same_device(expected: &DiskIdentity, now: &Disk) -> Result<(), Refusal> {
     }
     if expected.model != now.model {
         return Err(Refusal::Changed("different model".into()));
+    }
+    if expected.layout != now.layout {
+        return Err(Refusal::Changed(LAYOUT_CHANGED.into()));
     }
     Ok(())
 }
@@ -315,6 +327,7 @@ mod tests {
                 fs: "FAT32".into(),
             }],
             is_system: false,
+            layout: "mbr:1".into(),
             holds_program: false,
             read_only: false,
             offline: false,
@@ -513,6 +526,15 @@ mod tests {
         let mut renamed = stick.clone();
         renamed.model = "Other".into();
         assert!(clear(&id, &[renamed], &p, &[]).is_err());
+        // A twin with the same (or no) serial number under the same disk
+        // number: only what is on it differs.
+        let mut twin = stick.clone();
+        twin.layout = "mbr:2".into();
+        assert!(same_hardware(&id, &twin.identity()));
+        assert_eq!(
+            clear(&id, &[twin], &p, &[]).unwrap_err(),
+            Refusal::Changed(LAYOUT_CHANGED.into())
+        );
         // Same device, but it has become the system disk in the meantime.
         let mut sys = stick.clone();
         sys.is_system = true;

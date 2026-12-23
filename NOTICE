@@ -29,7 +29,7 @@ Rust crates
 
 BootForge is built with open-source Rust crates, among them eframe / egui,
 image, rfd, serde, serde_json, the RustCrypto hash crates (sha2, sha1, md-5),
-crc32fast, tiny-skia and embed-resource (build time) and the windows crate.
+crc32fast, flate2, lzma-rust2, tiny-skia and embed-resource (build time) and the windows crate.
 Each is used under its own licence (MIT and/or Apache-2.0 for most); see
 Cargo.lock for the exact versions and each crate for its terms.
 

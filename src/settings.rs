@@ -84,17 +84,69 @@ impl Settings {
     }
 
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Settings::load_reporting(dir).0
+    }
+
+    /// Like [`Settings::load`]; the text says what was wrong with the file.
+    /// What cannot be used is replaced by defaults, everything else is kept,
+    /// and a copy of the damaged file stays in the folder.
+    pub fn load_reporting(dir: &Path) -> (Settings, Option<String>) {
+        let path = dir.join("settings.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Settings::default(), None)
+            }
+            Err(e) => {
+                let text = format!("The settings could not be read ({e}); defaults are used.");
+                return (Settings::default(), Some(text));
+            }
+        };
+        if let Ok(s) = serde_json::from_slice(&bytes) {
+            return (s, None);
+        }
+        let _ = std::fs::write(dir.join("settings.damaged.json"), &bytes);
+        let settings = match serde_json::from_slice(&bytes) {
+            Ok(serde_json::Value::Object(found)) => Settings::salvage(found),
+            _ => Settings::default(),
+        };
+        let text = "The settings file was damaged. What could not be read was reset; the old file was kept as settings.damaged.json.";
+        (settings, Some(text.into()))
+    }
+
+    /// Takes over every field that is valid on its own.
+    fn salvage(found: serde_json::Map<String, serde_json::Value>) -> Settings {
+        let mut good = Settings::default();
+        for (key, value) in found {
+            let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&good) else {
+                break;
+            };
+            all.insert(key, value);
+            if let Ok(s) = serde_json::from_value(serde_json::Value::Object(all)) {
+                good = s;
+            }
+        }
+        good
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("settings.json"), json)
-            .map_err(|e| format!("Could not save settings: {e}"))
+        // Written beside the old file and swapped in, so that a crash or a
+        // full disk cannot leave half a settings file behind.
+        let temp = dir.join(format!("settings.json.{}.tmp", std::process::id()));
+        let write = || {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&temp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&temp, dir.join("settings.json"))
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("Could not save settings: {e}")
+        })
     }
 }
 
@@ -127,6 +179,34 @@ mod tests {
         assert!(!loaded.policy.show_usb_hdd);
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_and_its_good_parts_survive() {
+        let dir = std::env::temp_dir().join(format!("bootforge-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            Settings::load_reporting(&dir),
+            (Settings::default(), None),
+            "no file yet is not damage"
+        );
+        let text =
+            r#"{"theme":"Purple","verify":false,"eject":true,"recent_images":["D:\\a.iso"]}"#;
+        std::fs::write(dir.join("settings.json"), text).unwrap();
+        let (s, note) = Settings::load_reporting(&dir);
+        assert!(note.unwrap().contains("settings.damaged.json"));
+        assert_eq!(s.theme, ThemeChoice::Dark);
+        assert!(!s.verify && s.eject);
+        assert_eq!(s.recent_images, [PathBuf::from("D:\\a.iso")]);
+        // Saving replaces the damaged file; the copy stays, no temporary does.
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load_reporting(&dir), (s, None));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.damaged.json")).unwrap(),
+            text
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

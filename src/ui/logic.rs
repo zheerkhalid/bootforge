@@ -3,11 +3,11 @@
 
 use crate::backend::HashVerdict;
 use crate::engine::{Event, Stage};
-use crate::model::{Disk, DiskIdentity, FileSystem, Partition, Scheme, WriteMode};
+use crate::model::{Disk, DiskIdentity, FileSystem, ImageInfo, Partition, Scheme, WriteMode};
 use crate::plan;
-use crate::safety::{Listed, GIB};
+use crate::safety::{self, Listed, GIB};
 use crate::util::{human_size, nominal_size};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // --------------------------------------------------------------------------------------
 // Option mappings
@@ -96,6 +96,34 @@ pub fn thousands(n: u64) -> String {
 /// "57.8 GB (62,008,590,336 bytes)".
 pub fn exact_size(bytes: u64) -> String {
     format!("{} ({} bytes)", human_size(bytes), thousands(bytes))
+}
+
+/// The size line for an image, compressed or not.
+pub fn image_size(info: &ImageInfo) -> String {
+    if info.packed.is_some() {
+        crate::plan::size_text(info)
+    } else {
+        exact_size(info.size)
+    }
+}
+
+/// The backup file name for the chosen kind: `.img`, or `.img.gz` compressed.
+pub fn backup_name(path: &Path, gzip: bool) -> PathBuf {
+    let is = |p: &Path, e: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
+    let mut out = path.to_path_buf();
+    if is(&out, "gz") {
+        if gzip {
+            return out;
+        }
+        out.set_extension("");
+    }
+    if out.extension().is_none() {
+        out.set_extension("img");
+    }
+    if gzip {
+        out.as_mut_os_string().push(".gz");
+    }
+    out
 }
 
 /// "E: KESTREL (FAT32, 57.7 GB)".
@@ -289,12 +317,13 @@ pub fn check_selection(sel: &DiskIdentity, disks: &[Disk], listed: &[Listed]) ->
         // "removed" for us, the user has to pick it again.
         return SelectionCheck::Removed;
     };
-    if now.identity() != *sel {
+    // New contents on the same hardware (after a write, say) keep it chosen.
+    if !safety::same_hardware(&now.identity(), sel) {
         return SelectionCheck::Changed;
     }
     let offered = listed
         .iter()
-        .any(|l| l.blocked.is_none() && l.disk.identity() == *sel);
+        .any(|l| l.blocked.is_none() && l.disk.number == sel.number);
     if offered {
         SelectionCheck::Keep
     } else {
@@ -311,7 +340,12 @@ pub fn reconcile(
 ) -> Option<String> {
     let current = sel.as_ref()?;
     let text = match check_selection(current, disks, listed) {
-        SelectionCheck::Keep => return None,
+        SelectionCheck::Keep => {
+            if let Some(now) = disks.iter().find(|d| d.number == current.number) {
+                *sel = Some(now.identity());
+            }
+            return None;
+        }
         SelectionCheck::Removed => "The selected drive was removed. Choose a drive again.",
         SelectionCheck::Changed => {
             "The selected drive is no longer the same device. Choose a drive again."
@@ -322,6 +356,16 @@ pub fn reconcile(
     };
     *sel = None;
     Some(text.to_string())
+}
+
+/// Whether an open confirmation still describes the drive it names. Unlike a
+/// selection it is void as soon as anything about the drive has changed: the
+/// dialog lists what will be erased, and a drive of the same kind may have
+/// taken the place of the one it was opened for.
+pub fn still_confirmed(target: &DiskIdentity, disks: &[Disk]) -> bool {
+    disks
+        .iter()
+        .any(|d| d.number == target.number && d.identity() == *target)
 }
 
 /// The listed, selectable disk a selection points to.
@@ -645,9 +689,40 @@ mod tests {
         );
         assert!(selected_disk(&Some(kestrel.identity()), &l5).is_none());
 
+        // Same hardware, new partition table: still selected, with the new
+        // identity; a confirmation that was open for the old one is void.
+        let old = kestrel.identity();
+        assert!(still_confirmed(&old, &disks));
+        assert!(!still_confirmed(&old, &without));
+        let mut rewritten = disks.clone();
+        for d in &mut rewritten {
+            if d.number == kestrel.number {
+                d.layout = "mbr:2".into();
+            }
+        }
+        let (l6, _) = listable(&rewritten, &policy, &[]);
+        assert!(!still_confirmed(&old, &rewritten));
+        let mut sel = Some(old);
+        assert_eq!(reconcile(&mut sel, &rewritten, &l6), None);
+        assert!(selected_disk(&sel, &l6).is_some());
+        assert!(still_confirmed(sel.as_ref().unwrap(), &rewritten));
+
         // Nothing selected: nothing to say.
         let mut none = None;
         assert_eq!(reconcile(&mut none, &disks, &listed), None);
+    }
+
+    #[test]
+    fn backup_names_follow_the_compression_choice() {
+        let name = |p: &str, gz| backup_name(Path::new(p), gz).display().to_string();
+        assert_eq!(name("D:\\b\\stick", false), "D:\\b\\stick.img");
+        assert_eq!(name("D:\\b\\stick", true), "D:\\b\\stick.img.gz");
+        assert_eq!(name("D:\\b\\stick.img", true), "D:\\b\\stick.img.gz");
+        assert_eq!(name("D:\\b\\stick.img.gz", true), "D:\\b\\stick.img.gz");
+        assert_eq!(name("D:\\b\\stick.img.GZ", false), "D:\\b\\stick.img");
+        assert_eq!(name("D:\\b\\stick.bin", false), "D:\\b\\stick.bin");
+        // Each choice undoes the other.
+        assert_eq!(name(&name("D:\\b\\a.img", true), false), "D:\\b\\a.img");
     }
 
     #[test]

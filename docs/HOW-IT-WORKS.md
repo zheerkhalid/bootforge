@@ -21,6 +21,11 @@ stale backup GPT of the previous layout survives behind a smaller image. With
 "verify" on, the drive is read back afterwards and compared chunk by chunk
 (CRC-32 per 1 MiB to name the first bad offset, SHA-256 over everything).
 
+A **compressed image** (`.gz`, `.xz`) is read twice: first it is unpacked
+completely without writing anything, which checks the checksums inside the file
+and gives the exact size, and only then is it unpacked onto the drive. A damaged
+or oversized image is refused before the drive is changed.
+
 An ISO **without** a partition table (Windows setup images, for example) is not
 offered in image mode: copied raw, it would not boot from USB.
 
@@ -123,8 +128,9 @@ that cannot work, with the reason.
   `MD5SUMS`) that names the image, the listed value is filled in and the Create
   page offers to check the image against it. Only small text files in the
   image's own folder are read; nothing is downloaded.
-- **Back up a drive**: reads the whole drive into an image file (and prints its
-  checksums). **Restore** is image mode with that file.
+- **Back up a drive**: reads the whole drive into an image file, optionally
+  compressed with gzip (and prints the checksums of that file). The file has the
+  ending `.partial` until it is complete. **Restore** is image mode with that file.
 - **Restore a drive to a normal empty drive**: wipe, one partition (MBR or GPT),
   FAT32 or exFAT.
 - **Bad-block check** (optional, destructive): writes a pattern derived from each
@@ -161,7 +167,8 @@ size, connection, and every partition with drive letter, volume label and file
 system, and requires ticking "I understand…" first.
 
 **Identity re-check.** Between confirmation and the first write the disk list is
-read again; the disk number, size, model and serial number must be unchanged,
+read again; the disk number, size, model, serial number and partition table
+(disk signature or GUID, and where the partitions are) must be unchanged,
 and they are compared once more on the opened handle. If a drive was swapped in
 the meantime, nothing is written.
 
@@ -177,7 +184,7 @@ with a message naming the volume. Unlocking happens on success, error and
 cancel alike.
 
 **Cancel** stops between chunks. A cancelled write leaves a drive with partial
-contents: BootForge says so, and "Restore a drive to a normal empty drive" makes
+contents (unless nothing had been written yet): BootForge says so, and "Restore a drive to a normal empty drive" makes
 it usable again.
 
 **Sleep.** While a job runs, BootForge asks Windows not to put the PC to sleep
@@ -227,8 +234,9 @@ restarts elevated when you ask it to write.
 - **exFAT formatter**: written from the published specification and validated by
   BootForge's own parser only; it has not been checked by Windows on a real
   drive. FAT32 is the default for "restore to an empty drive".
-- **Compressed images** (`.gz`, `.xz`, `.zip`, …) are recognised but not
-  decompressed; unpack them first.
+- **Compressed images**: `.gz` and `.xz` are unpacked while writing, in image
+  mode only. `.zip`, `.zst`, `.bz2` and `.7z` are recognised and refused; unpack
+  them first.
 - **Multi-boot drives**, Windows To Go, persistence, and downloading images are
   out of scope.
 - **4Kn drives** (4096-byte logical sectors) are supported by the partitioner
@@ -282,6 +290,7 @@ been done.
 | `iso` | ISO 9660 / Joliet / Rock Ridge / UDF / El Torito reader, WIM metadata, image inspection, synthetic image builder for tests |
 | `part` | MBR and GPT writer and reader |
 | `fat32`, `exfat` | formatters, FAT32 writer and consistency checker |
+| `compress` | reading `.gz` and `.xz` images |
 | `imaging`, `hash` | raw write, verify, backup, bad-block check, checksums |
 | `plan` | advice: which mode, why, what blocks a write |
 | `unattend` | the Windows Setup answer file |
